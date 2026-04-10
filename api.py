@@ -137,7 +137,7 @@ def get_candles(
     try:
         from_dt = _to_datetime(from_date, is_start=True)
         to_dt   = _to_datetime(to_date,   is_start=False)
-    except Exception as exc:
+    except (Exception, SystemExit) as exc:
         raise HTTPException(status_code=422, detail=str(exc))
 
     if from_dt > to_dt:
@@ -317,7 +317,7 @@ def get_ticks(
     try:
         from_parsed = _to_datetime(from_dt, is_start=True)
         to_parsed   = _to_datetime(to_dt,   is_start=False)
-    except Exception as exc:
+    except (Exception, SystemExit) as exc:
         raise HTTPException(status_code=422, detail=str(exc))
 
     if from_parsed > to_parsed:
