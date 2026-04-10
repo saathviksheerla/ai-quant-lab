@@ -7,15 +7,18 @@ Tables used:
                     queries have been fetched; used for exact-range duplicate detection
   watched_symbols — symbols to poll every second during market hours
   tick_data       — 1-second real-time snapshots captured during market hours
+
+Connection pooling
+  A single PooledDB pool is created on first use (lazy init, thread-safe).
+  All callers still do conn = _get_connection() / conn.close() — close()
+  returns the connection to the pool instead of actually closing it.
 """
 
 from __future__ import annotations
 
-import os
-import sys
-import queue
-import threading
 import logging
+import os
+import threading
 from datetime import datetime
 from urllib.parse import urlparse
 from contextlib import contextmanager
@@ -30,83 +33,90 @@ ENV_FILE = os.path.join(os.path.dirname(__file__), ".env")
 try:
     import pymysql
     import pymysql.cursors
-except ImportError:
-    logger.error(
-        "PyMySQL is not installed.\n"
-        "Run: pip install pymysql"
-    )
-    sys.exit(1)
+except ImportError as exc:
+    raise ImportError("PyMySQL is not installed. Run: pip install pymysql") from exc
+
+try:
+    from dbutils.pooled_db import PooledDB
+except ImportError as exc:
+    raise ImportError("dbutils is not installed. Run: pip install dbutils") from exc
 
 
-_DB_POOL = None
-_POOL_LOCK = threading.Lock()
+# ---------------------------------------------------------------------------
+# Connection pool — one pool per process, created on first use
+# ---------------------------------------------------------------------------
 
-def _create_new_connection():
-    load_dotenv(dotenv_path=ENV_FILE)
-    url = os.getenv("MYSQL_URL", "")
-    if not url:
-        sys.exit("ERROR: MYSQL_URL not set in .env file.")
+_pool: PooledDB | None = None
+_pool_lock = threading.Lock()
 
-    parsed   = urlparse(url)
-    host     = parsed.hostname
-    port     = parsed.port or 3306
-    user     = parsed.username
-    password = parsed.password
-    database = parsed.path.lstrip("/")
+POOL_MIN_CACHED    = 2    # idle connections to keep open
+POOL_MAX_CACHED    = 5    # max idle connections in pool
+POOL_MAX_CONN      = 10   # hard cap on total open connections
+CONNECT_TIMEOUT    = 10   # seconds
 
-    try:
-        conn = pymysql.connect(
-            host=host, port=port, user=user,
-            password=password, database=database,
-            connect_timeout=10,
+
+def _get_pool() -> PooledDB:
+    global _pool
+    if _pool is not None:
+        return _pool
+
+    with _pool_lock:
+        if _pool is not None:          # double-checked locking
+            return _pool
+
+        load_dotenv(dotenv_path=ENV_FILE)
+        url = os.getenv("MYSQL_URL", "")
+        if not url:
+            raise RuntimeError("MYSQL_URL not set in .env file.")
+
+        parsed = urlparse(url)
+
+        _pool = PooledDB(
+            creator=pymysql,
+            mincached=POOL_MIN_CACHED,
+            maxcached=POOL_MAX_CACHED,
+            maxconnections=POOL_MAX_CONN,
+            blocking=True,             # wait for a free connection rather than raising
+            host=parsed.hostname,
+            port=parsed.port or 3306,
+            user=parsed.username,
+            password=parsed.password,
+            database=parsed.path.lstrip("/"),
+            connect_timeout=CONNECT_TIMEOUT,
             cursorclass=pymysql.cursors.DictCursor,
         )
-        return conn
-    except Exception as exc:
-        logger.error(f"Unexpected error connecting to MySQL: {exc}")
-        return None
+        logger.info(
+            "Connection pool created — %s@%s:%s/%s (min=%d, max=%d)",
+            parsed.username, parsed.hostname, parsed.port or 3306,
+            parsed.path.lstrip("/"),
+            POOL_MIN_CACHED, POOL_MAX_CONN,
+        )
 
-def _init_pool(pool_size=10):
-    global _DB_POOL
-    with _POOL_LOCK:
-        if _DB_POOL is None:
-            _DB_POOL = queue.Queue(maxsize=pool_size)
-            for _ in range(pool_size):
-                conn = _create_new_connection()
-                # we put None if connection failed so we can retry on fetch
-                _DB_POOL.put(conn)
+    return _pool
+
+
+def _get_connection():
+    """Return a connection from the pool. Call conn.close() to return it."""
+    return _get_pool().connection()
+
 
 @contextmanager
 def get_db_connection():
-    """Provides a thread-safe connection from the pool."""
-    if _DB_POOL is None:
-        _init_pool()
-
+    """Context manager that yields a pooled connection and returns it on exit."""
     conn = None
     try:
-        conn = _DB_POOL.get(block=True, timeout=5)
-        # Verify connection alive or create a new one if previously failed
-        if conn is None:
-            conn = _create_new_connection()
-        elif hasattr(conn, 'ping'):
-            conn.ping(reconnect=True)
-            
-        yield conn
-    except queue.Empty:
-        logger.error("Connection pool timeout, no free connection.")
-        yield None
+        conn = _get_connection()
     except Exception as exc:
-        logger.error(f"Error in get_db_connection: {exc}")
-        yield None
+        logger.error(f"DB connection error: {exc}")
+    try:
+        yield conn
     finally:
-        # Return connection back to the pool
-        if _DB_POOL is not None:
-             try:
-                 _DB_POOL.put(conn, block=False)
-             except queue.Full:
-                 if conn:
-                     conn.close()
+        if conn:
+            conn.close()
 
+# ---------------------------------------------------------------------------
+# Table DDL
+# ---------------------------------------------------------------------------
 
 _CREATE_FETCH_LOG_SQL = """
 CREATE TABLE IF NOT EXISTS fetch_log (
@@ -120,20 +130,112 @@ CREATE TABLE IF NOT EXISTS fetch_log (
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
 """
 
+_CREATE_PIPELINE_ERRORS_SQL = """
+CREATE TABLE IF NOT EXISTS pipeline_errors (
+    id            INT          AUTO_INCREMENT PRIMARY KEY,
+    source        VARCHAR(200),
+    symbol        VARCHAR(50),
+    exchange      VARCHAR(20),
+    interval_type VARCHAR(20),
+    error_type    VARCHAR(100),
+    error_message TEXT,
+    retry_count   INT          DEFAULT 1,
+    resolved      BOOLEAN      DEFAULT FALSE,
+    timestamp     DATETIME     DEFAULT CURRENT_TIMESTAMP
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+"""
+
+# Columns added in later versions — (column_name, ALTER statement)
+_PIPELINE_ERRORS_EXTRA_COLS = [
+    ("from_date",   "ALTER TABLE pipeline_errors ADD COLUMN from_date   DATE         DEFAULT NULL"),
+    ("to_date",     "ALTER TABLE pipeline_errors ADD COLUMN to_date     DATE         DEFAULT NULL"),
+    ("config_file", "ALTER TABLE pipeline_errors ADD COLUMN config_file VARCHAR(200) DEFAULT NULL"),
+]
+
+
+_CREATE_ENRICHED_VIEW_SQL = """
+CREATE OR REPLACE VIEW ohlcv_enriched AS
+SELECT
+    symbol,
+    timestamp,
+    open,
+    high,
+    low,
+    close,
+    volume,
+    ROUND(high - low, 4)                              AS candle_range,
+    ROUND(ABS(close - open), 4)                       AS body_size,
+    CASE WHEN close >= open THEN 1 ELSE 0 END         AS is_bullish,
+    ROUND(
+        100.0 * (close - LAG(close) OVER w)
+              / NULLIF(LAG(close) OVER w, 0),
+        4
+    )                                                  AS daily_return_pct
+FROM stock_data
+WINDOW w AS (PARTITION BY symbol ORDER BY timestamp);
+"""
+
 
 def ensure_table() -> None:
-    """Verify stock_data is accessible and create fetch_log if needed."""
-    try:
-        with get_db_connection() as conn:
-            if not conn:
-                return
-            cursor = conn.cursor()
-            cursor.execute("SELECT 1 FROM stock_data LIMIT 1")
-            cursor.execute(_CREATE_FETCH_LOG_SQL)
-            conn.commit()
-            cursor.close()
-    except Exception as exc:
-        logger.error(f"ensure_table: {exc}")
+    """Verify stock_data is accessible and create tables + enriched view if needed."""
+    conn   = _get_connection()
+    cursor = conn.cursor()
+    cursor.execute("SELECT 1 FROM stock_data LIMIT 1")
+    cursor.execute(_CREATE_FETCH_LOG_SQL)
+    cursor.execute(_CREATE_PIPELINE_ERRORS_SQL)
+    # Add extra columns only if they don't exist (compatible with older MySQL)
+    cursor.execute(
+        "SELECT COLUMN_NAME FROM information_schema.COLUMNS "
+        "WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'pipeline_errors'"
+    )
+    existing_cols = {r["COLUMN_NAME"] for r in cursor.fetchall()}
+    for col_name, alter_sql in _PIPELINE_ERRORS_EXTRA_COLS:
+        if col_name not in existing_cols:
+            cursor.execute(alter_sql)
+            logger.info("Added column pipeline_errors.%s", col_name)
+    cursor.execute(_CREATE_ENRICHED_VIEW_SQL)
+    conn.commit()
+    cursor.close()
+    conn.close()
+
+
+def log_pipeline_error(
+    pipeline_name: str,
+    instrument: str,
+    exchange: str,
+    interval: str,
+    from_dt: datetime,
+    to_dt: datetime,
+    error: Exception,
+    attempts: int,
+    config_file: str = "",
+) -> None:
+    """Write a failed fetch into pipeline_errors (Dead Letter Queue)."""
+    conn   = _get_connection()
+    cursor = conn.cursor()
+    cursor.execute(
+        """
+        INSERT INTO pipeline_errors
+            (source, symbol, exchange, interval_type,
+             from_date, to_date, error_type, error_message, retry_count, config_file)
+        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+        """,
+        (
+            pipeline_name,
+            instrument.upper(),
+            exchange.upper(),
+            interval,
+            from_dt.date(),
+            to_dt.date(),
+            type(error).__name__,
+            str(error),
+            attempts,
+            config_file,
+        ),
+    )
+    conn.commit()
+    cursor.close()
+    conn.close()
 
 
 def data_exists(
@@ -183,7 +285,12 @@ def save_to_db(
     from_dt: datetime,
     to_dt: datetime,
 ) -> int:
-    """Insert candles into stock_data and log the query in fetch_log."""
+    """
+    Insert candles into stock_data and log the query in fetch_log.
+    Duplicate candle rows (instrument_token, timestamp) are silently skipped.
+
+    Returns number of candle rows actually inserted.
+    """
     if df.empty:
         return 0
 
@@ -233,6 +340,52 @@ def save_to_db(
         logger.error(f"save_to_db: {exc}")
     
     return rows_inserted
+
+
+# ---------------------------------------------------------------------------
+# Enriched view query
+# ---------------------------------------------------------------------------
+
+def get_enriched_candles(
+    symbol: str,
+    from_dt: datetime,
+    to_dt: datetime,
+) -> list[dict]:
+    """
+    Query the ohlcv_enriched view — returns OHLCV plus DB-computed columns:
+    candle_range, body_size, is_bullish, daily_return_pct.
+    """
+    conn   = _get_connection()
+    cursor = conn.cursor()
+    cursor.execute(
+        """
+        SELECT symbol, timestamp, open, high, low, close, volume,
+               candle_range, body_size, is_bullish, daily_return_pct
+          FROM ohlcv_enriched
+         WHERE symbol    = %s
+           AND timestamp BETWEEN %s AND %s
+         ORDER BY timestamp ASC
+        """,
+        (symbol.upper(), from_dt, to_dt),
+    )
+    rows = cursor.fetchall()
+    cursor.close()
+    conn.close()
+    return [
+        {
+            "timestamp":        row["timestamp"].isoformat(),
+            "open":             float(row["open"]),
+            "high":             float(row["high"]),
+            "low":              float(row["low"]),
+            "close":            float(row["close"]),
+            "volume":           int(row["volume"]),
+            "candle_range":     float(row["candle_range"])     if row["candle_range"]     is not None else None,
+            "body_size":        float(row["body_size"])        if row["body_size"]        is not None else None,
+            "is_bullish":       bool(row["is_bullish"]),
+            "daily_return_pct": float(row["daily_return_pct"]) if row["daily_return_pct"] is not None else None,
+        }
+        for row in rows
+    ]
 
 
 # ---------------------------------------------------------------------------
@@ -327,7 +480,10 @@ def remove_watched_symbol(symbol: str, exchange: str = "NSE") -> bool:
 
 
 def save_ticks(ticks: list[dict]) -> int:
-    """Bulk-insert real-time 1-second tick snapshots into stock_data"""
+    """
+    Bulk-insert real-time 1-second tick snapshots into stock_data.
+    Returns number of rows inserted.
+    """
     if not ticks:
         return 0
 

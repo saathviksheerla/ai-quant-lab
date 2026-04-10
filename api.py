@@ -40,6 +40,7 @@ from database import (
     ensure_table, data_exists, save_to_db, get_db_connection,
     ensure_tick_tables,
     get_watched_symbols, add_watched_symbol, remove_watched_symbol,
+    get_enriched_candles,
 )
 from ticker import ticker_manager
 
@@ -212,6 +213,45 @@ def get_candles(
         "interval": interval, "from": from_dt.date().isoformat(),
         "to": to_dt.date().isoformat(), "rows_saved": rows_saved,
         "total": len(candles), "candles": candles,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Enriched candles — DB-computed derived columns
+# ---------------------------------------------------------------------------
+
+@app.get("/candles/enriched", tags=["Candles"])
+def get_candles_enriched(
+    symbol:    str = Query(...,   description="Trading symbol e.g. RELIANCE"),
+    from_date: str = Query(...,   alias="from", description="Start date YYYY-MM-DD"),
+    to_date:   str = Query(...,   alias="to",   description="End date YYYY-MM-DD"),
+):
+    """
+    Return OHLCV candles with DB-computed columns from the ohlcv_enriched view:
+    candle_range, body_size, is_bullish, daily_return_pct.
+
+    Data must already be loaded via GET /candles first.
+    """
+    try:
+        from_dt = _to_datetime(from_date, is_start=True)
+        to_dt   = _to_datetime(to_date,   is_start=False)
+    except Exception as exc:
+        raise HTTPException(status_code=422, detail=str(exc))
+
+    if from_dt > to_dt:
+        raise HTTPException(status_code=422, detail="from_date must be earlier than to_date")
+
+    try:
+        candles = get_enriched_candles(symbol, from_dt, to_dt)
+    except Exception as exc:
+        raise HTTPException(status_code=503, detail=f"Database error: {exc}")
+
+    return {
+        "symbol": symbol.upper(),
+        "from":   from_dt.date().isoformat(),
+        "to":     to_dt.date().isoformat(),
+        "total":  len(candles),
+        "candles": candles,
     }
 
 
