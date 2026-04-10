@@ -37,7 +37,7 @@ from pydantic import BaseModel
 from auth import get_login_url, generate_session, get_authenticated_kite
 from fetcher import fetch_historical_data, _to_datetime
 from database import (
-    ensure_table, data_exists, save_to_db, _get_connection,
+    ensure_table, data_exists, save_to_db, get_db_connection,
     ensure_tick_tables,
     get_watched_symbols, add_watched_symbol, remove_watched_symbol,
 )
@@ -184,6 +184,11 @@ def get_candles(
                 instrument_token = token
             cur_start = cur_end + timedelta(days=1)
     except Exception as exc:
+        if "api_key" in str(exc) or "access_token" in str(exc):
+            raise HTTPException(
+                status_code=404, 
+                detail="No historical data available for this date range (Kite Connect subscription limits reached)."
+            )
         raise HTTPException(status_code=400, detail=f"Kite API error: {exc}")
 
     if not all_frames:
@@ -319,23 +324,24 @@ def get_ticks(
         raise HTTPException(status_code=422, detail="from must be earlier than to")
 
     try:
-        conn   = _get_connection()
-        cursor = conn.cursor()
-        cursor.execute(
-            """
-            SELECT instrument_token, symbol, timestamp,
-                   open, high, low, close, volume
-              FROM stock_data
-             WHERE symbol    = %s
-               AND timestamp BETWEEN %s AND %s
-             ORDER BY timestamp ASC
-             LIMIT %s
-            """,
-            (symbol.upper(), from_parsed, to_parsed, limit),
-        )
-        rows = cursor.fetchall()
-        cursor.close()
-        conn.close()
+        with get_db_connection() as conn:
+            if not conn:
+                raise HTTPException(status_code=503, detail="Database connection failed")
+            cursor = conn.cursor()
+            cursor.execute(
+                """
+                SELECT instrument_token, symbol, timestamp,
+                       open, high, low, close, volume
+                  FROM stock_data
+                 WHERE symbol    = %s
+                   AND timestamp BETWEEN %s AND %s
+                 ORDER BY timestamp ASC
+                 LIMIT %s
+                """,
+                (symbol.upper(), from_parsed, to_parsed, limit),
+            )
+            rows = cursor.fetchall()
+            cursor.close()
     except Exception as exc:
         raise HTTPException(status_code=503, detail=f"Database query failed: {exc}")
 
@@ -367,21 +373,22 @@ def get_ticks(
 
 def _fetch_candles_from_db(symbol: str, from_dt: datetime, to_dt: datetime) -> list[dict]:
     try:
-        conn   = _get_connection()
-        cursor = conn.cursor()
-        cursor.execute(
-            """
-            SELECT timestamp, open, high, low, close, volume
-              FROM stock_data
-             WHERE symbol    = %s
-               AND timestamp BETWEEN %s AND %s
-             ORDER BY timestamp
-            """,
-            (symbol.upper(), from_dt, to_dt),
-        )
-        rows = cursor.fetchall()
-        cursor.close()
-        conn.close()
+        with get_db_connection() as conn:
+            if not conn:
+                raise HTTPException(status_code=503, detail="Database connection failed")
+            cursor = conn.cursor()
+            cursor.execute(
+                """
+                SELECT timestamp, open, high, low, close, volume
+                  FROM stock_data
+                 WHERE symbol    = %s
+                   AND timestamp BETWEEN %s AND %s
+                 ORDER BY timestamp
+                """,
+                (symbol.upper(), from_dt, to_dt),
+            )
+            rows = cursor.fetchall()
+            cursor.close()
     except Exception as exc:
         raise HTTPException(status_code=503, detail=f"Database query failed: {exc}")
 
