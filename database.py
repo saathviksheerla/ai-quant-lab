@@ -276,6 +276,20 @@ def data_exists(
         return False
 
 
+def transform(df: pd.DataFrame) -> pd.DataFrame:
+    """
+    Light cleaning before DB insert:
+      - drop exact duplicate timestamps
+      - drop rows where high < low (corrupt candles)
+      - ensure the index is datetime
+    """
+    df = df[~df.index.duplicated(keep="first")]
+    df = df[df["high"] >= df["low"]]
+    if not isinstance(df.index, pd.DatetimeIndex):
+        df.index = pd.to_datetime(df.index)
+    return df
+
+
 def save_to_db(
     df: pd.DataFrame,
     symbol: str,
@@ -286,13 +300,15 @@ def save_to_db(
     to_dt: datetime,
 ) -> int:
     """
-    Insert candles into stock_data and log the query in fetch_log.
+    Clean, then insert candles into stock_data and log the query in fetch_log.
     Duplicate candle rows (instrument_token, timestamp) are silently skipped.
 
     Returns number of candle rows actually inserted.
     """
     if df.empty:
         return 0
+
+    df = transform(df)
 
     rows_inserted = 0
     try:

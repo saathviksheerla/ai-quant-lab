@@ -9,6 +9,8 @@ Given a trading symbol, exchange, date range, and candle interval this module:
 
 from __future__ import annotations
 
+import sys
+import time
 import logging
 from datetime import datetime, date
 from typing import Union
@@ -35,6 +37,33 @@ INTERVAL_MAX_DAYS = {
     "60minute": 400,
     "day": 2000,
 }
+
+
+def _fetch_with_retry(fn, symbol: str, max_attempts: int = 3, backoff_seconds: int = 2):
+    """
+    Call fn(), retrying on failure with exponential backoff.
+
+    Wait schedule (base=2):  attempt 1 → 2s, attempt 2 → 4s, attempt 3 → give up.
+    """
+    last_exc = None
+    for attempt in range(max_attempts):
+        try:
+            return fn()
+        except Exception as exc:
+            last_exc = exc
+            if attempt < max_attempts - 1:
+                wait = backoff_seconds * (2 ** attempt)
+                logger.warning(
+                    "Attempt %d/%d failed for %s: %s — retrying in %ds…",
+                    attempt + 1, max_attempts, symbol, exc, wait,
+                )
+                time.sleep(wait)
+            else:
+                logger.error(
+                    "All %d attempts exhausted for %s: %s",
+                    max_attempts, symbol, exc,
+                )
+    raise last_exc
 
 
 def lookup_instrument_token(
@@ -94,6 +123,8 @@ def fetch_historical_data(
     exchange: str = "NSE",
     continuous: bool = False,
     oi: bool = False,
+    max_attempts: int = 3,
+    backoff_seconds: int = 2,
 ) -> pd.DataFrame:
     """
     Fetch OHLCV candle data for a symbol and return a DataFrame.
@@ -142,13 +173,18 @@ def fetch_historical_data(
         interval, symbol, exchange, from_dt.date(), to_dt.date(), instrument_token,
     )
 
-    records = kite.historical_data(
-        instrument_token=instrument_token,
-        from_date=from_dt,
-        to_date=to_dt,
-        interval=interval,
-        continuous=continuous,
-        oi=oi,
+    records = _fetch_with_retry(
+        lambda: kite.historical_data(
+            instrument_token=instrument_token,
+            from_date=from_dt,
+            to_date=to_dt,
+            interval=interval,
+            continuous=continuous,
+            oi=oi,
+        ),
+        symbol=symbol,
+        max_attempts=max_attempts,
+        backoff_seconds=backoff_seconds,
     )
 
     if not records:
